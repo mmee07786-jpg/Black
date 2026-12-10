@@ -7,7 +7,15 @@ const {
   ChannelType, MessageFlags, Events,
 } = require('discord.js');
 
-const { TOKEN } = process.env;
+// التوكن: من متغيرات الاستضافة (TOKEN) أو من ملف config.json
+let TOKEN = process.env.TOKEN;
+if (!TOKEN) {
+  try { TOKEN = require('./config.json').token; } catch { /* ما في ملف */ }
+}
+if (!TOKEN || TOKEN.includes('الصق')) {
+  console.error('❌ ما لقيت التوكن. حطه في config.json أو في متغير TOKEN بالاستضافة.');
+  process.exit(1);
+}
 const NICK = '{BLACKLIST}';
 const EPHEMERAL = MessageFlags.Ephemeral;
 
