@@ -3,7 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const {
   Client, GatewayIntentBits, PermissionFlagsBits, SlashCommandBuilder,
-  EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle,
+  EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, AttachmentBuilder,
   ChannelType, MessageFlags, Events,
 } = require('discord.js');
 
@@ -21,12 +21,25 @@ const NICK = '{BLACKLIST}';
 const EPHEMERAL = MessageFlags.Ephemeral;
 
 // ───────────── Storage (JSON file) ─────────────
-const DB_FILE = path.join(__dirname, 'data', 'blacklist.json');
-fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
+const DATA_DIR = path.join(__dirname, 'data');
+const DB_FILE = path.join(DATA_DIR, 'blacklist.json');
+fs.mkdirSync(DATA_DIR, { recursive: true });
 const db = fs.existsSync(DB_FILE) ? JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) : {};
 const save = () => fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
 const g = (id) =>
-  (db[id] ??= { roleId: null, appealsId: null, logId: null, staffId: null, locked: false, panelId: null, users: {} });
+  (db[id] ??= {
+    roleId: null, appealsId: null, logId: null, staffId: null,
+    locked: false, panelId: null, panelImage: null, users: {},
+  });
+
+// Allowed panel image types (static images + GIF)
+const ALLOWED_IMAGES = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+};
+const MAX_IMAGE_SIZE = 8 * 1024 * 1024; // 8 MB
 
 // ───────────── Commands ─────────────
 const commands = [
@@ -47,7 +60,12 @@ const commands = [
       s.setName('add').setDescription('Add a member to the blacklist')
         .addUserOption((o) => o.setName('user').setDescription('The member').setRequired(true))
         .addStringOption((o) => o.setName('reason').setDescription('Reason').setRequired(true)))
-    .addSubcommand((s) => s.setName('list').setDescription('Show all blacklisted members')),
+    .addSubcommand((s) => s.setName('list').setDescription('Show all blacklisted members'))
+    .addSubcommand((s) =>
+      s.setName('setimage').setDescription('Set the image or GIF shown under the ticket panel')
+        .addAttachmentOption((o) =>
+          o.setName('image').setDescription('PNG, JPG, WEBP or GIF').setRequired(true)))
+    .addSubcommand((s) => s.setName('removeimage').setDescription('Remove the image from the ticket panel')),
   new SlashCommandBuilder()
     .setName('unblacklist')
     .setDescription('Remove a member from the blacklist')
@@ -96,30 +114,42 @@ async function lockAll(guild, role) {
 }
 
 // ───────────── Ticket panel (Arabic + English) ─────────────
-function panelPayload() {
+function panelPayload(data) {
   const embed = new EmbedBuilder()
     .setColor(0x2b2d31)
-    .setTitle('📩 Blacklist Appeal | طلب رفع البلاك ليست')
     .setDescription(
-      '**🇬🇧 English**\n' +
-      'If you believe you were blacklisted by mistake, or you want your blacklist removed, ' +
-      'press the button below to open a private appeal ticket.\n\n' +
-      '• Explain clearly why your blacklist should be removed.\n' +
-      '• Be honest and respectful, and attach proof if you have any.\n' +
-      '• Open only one ticket and wait for a staff member to reply.\n\n' +
+      '__📩 Blacklist Appeal | طلب رفع البلاك ليست__\n\n' +
+      '__**🇬🇧 English**__\n\n' +
+      '__**If you believe you were blacklisted by mistake, or you want your blacklist removed, ' +
+      'press the button below to open a private appeal ticket.**__\n\n' +
+      '• __Explain clearly why your blacklist should be removed.__\n' +
+      '• __Be honest and respectful, and attach proof if you have any.__\n' +
+      '• __Open only one ticket and wait for a staff member to reply.__\n\n' +
       '━━━━━━━━━━━━━━━━━━\n\n' +
-      '**🇸🇦 العربية**\n' +
-      'إذا كنت ترى أنه تم وضعك في البلاك ليست بالخطأ، أو تريد رفع البلاك ليست عنك، ' +
-      'اضغط على الزر بالأسفل لفتح تذكرة خاصة.\n\n' +
-      '• اشرح بوضوح سبب طلبك لرفع البلاك ليست.\n' +
-      '• كن صادقاً ومحترماً، وأرفق إثباتاً إن وجد.\n' +
-      '• افتح تذكرة واحدة فقط وانتظر رد أحد أفراد الإدارة.',
+      '__**🇸🇦 العربية**__\n\n' +
+      '__**إذا كنت ترى أنه تم وضعك في البلاك ليست بالخطأ، أو تريد رفع البلاك ليست عنك، ' +
+      'اضغط على الزر بالأسفل لفتح تذكرة خاصة.**__\n\n' +
+      '• __اشرح بوضوح سبب طلبك لرفع البلاك ليست.__\n' +
+      '• __كن صادقاً ومحترماً، وأرفق إثباتاً إن وجد.__\n' +
+      '• __افتح تذكرة واحدة فقط وانتظر رد أحد أفراد الإدارة.__',
     );
+
   const row = new ActionRowBuilder().addComponents(
     new ButtonBuilder().setCustomId('open_appeal').setLabel('Open Ticket | فتح تذكرة')
       .setEmoji('📩').setStyle(ButtonStyle.Primary),
   );
-  return { embeds: [embed], components: [row] };
+
+  const files = [];
+  if (data.panelImage) {
+    const file = path.join(DATA_DIR, data.panelImage);
+    if (fs.existsSync(file)) {
+      const name = `panel${path.extname(data.panelImage)}`;
+      embed.setImage(`attachment://${name}`);
+      files.push(new AttachmentBuilder(file, { name }));
+    }
+  }
+
+  return { embeds: [embed], components: [row], files };
 }
 
 // Posts the panel, or updates it if it already exists
@@ -131,10 +161,11 @@ async function ensurePanel(guild) {
 
   const existing = data.panelId ? await ch.messages.fetch(data.panelId).catch(() => null) : null;
   if (existing) {
-    await existing.edit(panelPayload()).catch(() => {});
+    // attachments: [] clears the old image so the new one (or none) replaces it
+    await existing.edit({ ...panelPayload(data), attachments: [] }).catch((e) => console.warn('Panel edit failed:', e.message));
     return;
   }
-  const msg = await ch.send(panelPayload());
+  const msg = await ch.send(panelPayload(data));
   data.panelId = msg.id;
   save();
 }
@@ -194,6 +225,56 @@ async function cmdSetup(i) {
     `✅ Setup complete\nRole: ${role}\nAppeals channel: ${appeals}` +
     `${logCh ? `\nLog channel: ${logCh}` : ''}${staff ? `\nStaff role: ${staff}` : ''}`,
   );
+}
+
+// ───────────── /blacklist setimage ─────────────
+async function cmdSetImage(i) {
+  await i.deferReply({ flags: EPHEMERAL });
+  const { guild } = i;
+  const data = g(guild.id);
+  if (!data.appealsId) return i.editReply(NOT_SETUP);
+
+  const att = i.options.getAttachment('image');
+  const type = (att.contentType || '').split(';')[0].toLowerCase();
+  const ext = ALLOWED_IMAGES[type];
+  if (!ext) return i.editReply('❌ Only static images (PNG, JPG, WEBP) or GIFs are allowed.');
+  if (att.size > MAX_IMAGE_SIZE) return i.editReply('❌ The file is too large. Maximum size is 8 MB.');
+
+  let buf;
+  try {
+    const res = await fetch(att.url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    buf = Buffer.from(await res.arrayBuffer());
+  } catch (e) {
+    console.error(e);
+    return i.editReply('❌ Could not download the file. Try again.');
+  }
+
+  // Remove the old image file if there is one
+  if (data.panelImage) fs.rmSync(path.join(DATA_DIR, data.panelImage), { force: true });
+
+  const file = `panel_${guild.id}.${ext}`;
+  fs.writeFileSync(path.join(DATA_DIR, file), buf);
+  data.panelImage = file;
+  save();
+
+  await ensurePanel(guild);
+  return i.editReply('✅ The ticket panel image has been updated.');
+}
+
+// ───────────── /blacklist removeimage ─────────────
+async function cmdRemoveImage(i) {
+  await i.deferReply({ flags: EPHEMERAL });
+  const { guild } = i;
+  const data = g(guild.id);
+  if (!data.panelImage) return i.editReply('❌ The ticket panel has no image.');
+
+  fs.rmSync(path.join(DATA_DIR, data.panelImage), { force: true });
+  data.panelImage = null;
+  save();
+
+  await ensurePanel(guild);
+  return i.editReply('✅ The ticket panel image has been removed.');
 }
 
 // ───────────── /blacklist add ─────────────
@@ -405,6 +486,8 @@ client.on(Events.InteractionCreate, async (i) => {
       const sub = i.options.getSubcommand();
       if (sub === 'setup') return await cmdSetup(i);
       if (sub === 'add') return await cmdAdd(i);
+      if (sub === 'setimage') return await cmdSetImage(i);
+      if (sub === 'removeimage') return await cmdRemoveImage(i);
       return await cmdList(i);
     }
     if (i.commandName === 'unblacklist') return await cmdRemove(i);
