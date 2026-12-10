@@ -29,7 +29,8 @@ const save = () => fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
 const g = (id) =>
   (db[id] ??= {
     roleId: null, appealsId: null, logId: null, staffId: null,
-    locked: false, panelId: null, panelImage: null, users: {},
+    locked: false, panelId: null, panelImage: null,
+    ticketCount: 0, categoryId: null, users: {},
   });
 
 // Allowed panel image types (static images + GIF)
@@ -65,7 +66,12 @@ const commands = [
       s.setName('setimage').setDescription('Set the image or GIF shown under the ticket panel')
         .addAttachmentOption((o) =>
           o.setName('image').setDescription('PNG, JPG, WEBP or GIF').setRequired(true)))
-    .addSubcommand((s) => s.setName('removeimage').setDescription('Remove the image from the ticket panel')),
+    .addSubcommand((s) => s.setName('removeimage').setDescription('Remove the image from the ticket panel'))
+    .addSubcommand((s) =>
+      s.setName('ticketcategory').setDescription('Set the category where ticket channels are created')
+        .addChannelOption((o) =>
+          o.setName('category').setDescription('The category')
+            .addChannelTypes(ChannelType.GuildCategory).setRequired(true))),
   new SlashCommandBuilder()
     .setName('unblacklist')
     .setDescription('Remove a member from the blacklist')
@@ -162,8 +168,12 @@ async function ensurePanel(guild) {
   const existing = data.panelId ? await ch.messages.fetch(data.panelId).catch(() => null) : null;
   if (existing) {
     // attachments: [] clears the old image so the new one (or none) replaces it
-    await existing.edit({ ...panelPayload(data), attachments: [] }).catch((e) => console.warn('Panel edit failed:', e.message));
-    return;
+    const edited = await existing.edit({ ...panelPayload(data), attachments: [] }).catch((e) => {
+      console.warn('Panel edit failed, re-sending:', e.message);
+      return null;
+    });
+    if (edited) return;
+    await existing.delete().catch(() => {});
   }
   const msg = await ch.send(panelPayload(data));
   data.panelId = msg.id;
@@ -369,15 +379,23 @@ async function cmdRemove(i) {
   }
 
   // Close the ticket if there is one (Arabic + English)
-  if (rec.thread) {
-    const t = await client.channels.fetch(rec.thread).catch(() => null);
+  const ticketId = rec.ticket ?? rec.thread;
+  if (ticketId) {
+    const t = await client.channels.fetch(ticketId).catch(() => null);
     if (t) {
+      const isThread = t.isThread?.();
       await t.send(
         '✅ **Blacklist removed. This ticket is now closed.**\n' +
-        '✅ **تم رفع البلاك ليست. تم إغلاق هذه التذكرة.**',
+        '✅ **تم رفع البلاك ليست. تم إغلاق هذه التذكرة.**' +
+        (isThread ? '' : '\n\n⏳ This channel will be deleted in 10 seconds | سيتم حذف هذه الروم بعد 10 ثواني'),
       ).catch(() => {});
-      await t.setLocked(true).catch(() => {});
-      await t.setArchived(true).catch(() => {});
+      if (isThread) {
+        // Old tickets that were created as private threads
+        await t.setLocked(true).catch(() => {});
+        await t.setArchived(true).catch(() => {});
+      } else {
+        setTimeout(() => t.delete('Blacklist removed').catch(() => {}), 10_000);
+      }
     }
   }
 
@@ -409,44 +427,136 @@ async function cmdList(i) {
 
 // ───────────── Open ticket button (Arabic + English) ─────────────
 async function openAppeal(i) {
-  const data = g(i.guild.id);
+  await i.deferReply({ flags: EPHEMERAL });
+  const { guild } = i;
+  const data = g(guild.id);
   const rec = data.users[i.user.id];
   if (!rec) {
-    return i.reply({
-      content: '❌ You are not blacklisted.\n❌ أنت لست في البلاك ليست.',
-      flags: EPHEMERAL,
-    });
+    return i.editReply('❌ You are not blacklisted.\n❌ أنت لست في البلاك ليست.');
   }
 
-  if (rec.thread) {
-    const old = await client.channels.fetch(rec.thread).catch(() => null);
-    if (old && !old.archived) {
-      return i.reply({
-        content: `You already have an open ticket: ${old}\nلديك تذكرة مفتوحة بالفعل: ${old}`,
-        flags: EPHEMERAL,
-      });
+  // Already has an open ticket?
+  const oldId = rec.ticket ?? rec.thread;
+  if (oldId) {
+    const old = await client.channels.fetch(oldId).catch(() => null);
+    if (old && !(old.isThread?.() && old.archived)) {
+      return i.editReply(`You already have an open ticket: ${old}\nلديك تذكرة مفتوحة بالفعل: ${old}`);
     }
   }
 
-  const thread = await i.channel.threads.create({
-    name: `appeal-${i.user.username}`.slice(0, 90),
-    type: ChannelType.PrivateThread,
-    invitable: false,
-  });
-  await thread.members.add(i.user.id);
-  rec.thread = thread.id;
+  // Ticket number: keeps increasing forever (1, 2, 3 ... 1000000 ...)
+  data.ticketCount = (data.ticketCount ?? 0) + 1;
+  const num = data.ticketCount;
   save();
 
-  await thread.send(
+  // Category: the one set by /blacklist ticketcategory, otherwise the appeals channel's category
+  const appealsCh = await guild.channels.fetch(data.appealsId).catch(() => null);
+  let parent = data.categoryId ?? appealsCh?.parentId ?? null;
+  if (parent && !guild.channels.cache.has(parent)) parent = null;
+
+  const me = guild.members.me;
+  const memberPerms = [
+    PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages,
+    PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.AttachFiles,
+    PermissionFlagsBits.EmbedLinks,
+  ];
+  const overwrites = [
+    { id: guild.id, deny: [PermissionFlagsBits.ViewChannel] },
+    {
+      id: me.id,
+      allow: [
+        PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages,
+        PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.ManageChannels,
+        PermissionFlagsBits.EmbedLinks,
+      ],
+    },
+    { id: i.user.id, allow: memberPerms },
+  ];
+  if (data.staffId) overwrites.push({ id: data.staffId, allow: memberPerms });
+
+  let channel;
+  try {
+    channel = await guild.channels.create({
+      name: `black-${num}`,
+      type: ChannelType.GuildText,
+      parent,
+      topic: `Blacklist appeal | ${i.user.tag} (${i.user.id})`,
+      permissionOverwrites: overwrites,
+    });
+  } catch (e) {
+    console.error(e);
+    if (data.ticketCount === num) { data.ticketCount = num - 1; save(); }
+    return i.editReply(
+      '❌ Could not create the ticket. Make sure the bot has the Manage Channels permission.\n' +
+      '❌ تعذر فتح التذكرة، تأكد أن البوت لديه صلاحية Manage Channels.',
+    );
+  }
+
+  rec.ticket = channel.id;
+  delete rec.thread;
+  save();
+
+  await channel.send({
+    content:
     `${i.user} ${data.staffId ? `<@&${data.staffId}>` : ''}\n\n` +
     `**Blacklist reason | سبب البلاك ليست:** ${rec.reason}\n\n` +
     '**🇬🇧 English:** Please explain why your blacklist should be removed and wait for a staff member to reply.\n' +
     '**🇸🇦 العربية:** الرجاء كتابة سبب طلبك لرفع البلاك ليست وانتظار رد أحد أفراد الإدارة.',
-  );
-  return i.reply({
-    content: `✅ Your ticket has been opened: ${thread}\n✅ تم فتح تذكرتك: ${thread}`,
-    flags: EPHEMERAL,
+    components: [
+      new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('close_ticket').setLabel('Close Ticket | إغلاق التذكرة')
+          .setEmoji('🔒').setStyle(ButtonStyle.Danger),
+      ),
+    ],
   });
+  return i.editReply(`✅ Your ticket has been opened: ${channel}\n✅ تم فتح تذكرتك: ${channel}`);
+}
+
+// ───────────── Close ticket button (staff only) ─────────────
+async function closeTicket(i) {
+  const data = g(i.guild.id);
+  const isStaff =
+    i.memberPermissions.has(PermissionFlagsBits.ManageRoles) ||
+    (data.staffId && i.member.roles.cache.has(data.staffId));
+  if (!isStaff) {
+    return i.reply({
+      content: '❌ Only staff can close tickets.\n❌ فقط الإدارة تستطيع إغلاق التذاكر.',
+      flags: EPHEMERAL,
+    });
+  }
+
+  // Find the ticket owner and free them to open a new ticket later (they stay blacklisted)
+  const entry = Object.entries(data.users).find(([, r]) => (r.ticket ?? r.thread) === i.channel.id);
+  if (entry) {
+    entry[1].ticket = null;
+    delete entry[1].thread;
+    save();
+  }
+
+  await i.reply(
+    `🔒 Ticket closed by ${i.user}. This channel will be deleted in 10 seconds.\n` +
+    `🔒 تم إغلاق التذكرة بواسطة ${i.user}. سيتم حذف هذه الروم بعد 10 ثواني.`,
+  );
+
+  const embed = new EmbedBuilder().setColor(0xfee75c).setTitle('🔒 Ticket Closed')
+    .addFields(
+      { name: 'Ticket', value: i.channel.name },
+      { name: 'Member', value: entry ? `<@${entry[0]}> (${entry[0]})` : 'Unknown' },
+      { name: 'By', value: `${i.user}` },
+    ).setTimestamp();
+  log(i.guild, embed);
+
+  const ch = i.channel;
+  setTimeout(() => ch.delete('Ticket closed').catch(() => {}), 10_000);
+}
+
+// ───────────── /blacklist ticketcategory ─────────────
+async function cmdTicketCategory(i) {
+  const category = i.options.getChannel('category');
+  const data = g(i.guild.id);
+  data.categoryId = category.id;
+  save();
+  return i.reply({ content: `✅ Ticket channels will now be created in **${category.name}**.`, flags: EPHEMERAL });
 }
 
 // ───────────── Events ─────────────
@@ -476,6 +586,7 @@ client.on(Events.GuildMemberAdd, async (member) => {
 client.on(Events.InteractionCreate, async (i) => {
   try {
     if (i.isButton() && i.customId === 'open_appeal') return await openAppeal(i);
+    if (i.isButton() && i.customId === 'close_ticket') return await closeTicket(i);
     if (!i.isChatInputCommand()) return;
 
     if (!i.memberPermissions.has(PermissionFlagsBits.ManageRoles)) {
@@ -488,6 +599,7 @@ client.on(Events.InteractionCreate, async (i) => {
       if (sub === 'add') return await cmdAdd(i);
       if (sub === 'setimage') return await cmdSetImage(i);
       if (sub === 'removeimage') return await cmdRemoveImage(i);
+      if (sub === 'ticketcategory') return await cmdTicketCategory(i);
       return await cmdList(i);
     }
     if (i.commandName === 'unblacklist') return await cmdRemove(i);
